@@ -1,0 +1,221 @@
+import os
+import pymysql
+from functools import wraps
+from flask import Flask, request, redirect, session, flash, render_template_string
+from werkzeug.security import generate_password_hash, check_password_hash
+
+def load_env(path):
+    with open(path) as f:
+        for line in f:
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                k, v = line.split("=", 1)
+                os.environ.setdefault(k, v)
+
+load_env(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
+
+app = Flask(__name__)
+app.secret_key = os.environ["SECRET_KEY"]
+app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Lax")
+
+def db():
+    return pymysql.connect(
+        host=os.environ["DB_HOST"], user=os.environ["DB_USER"],
+        password=os.environ["DB_PASSWORD"], database=os.environ["DB_NAME"],
+        cursorclass=pymysql.cursors.DictCursor, autocommit=True, connect_timeout=5)
+
+def run(sql, args=(), fetch=None):
+    conn = db()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(sql, args)
+            if fetch == "one":
+                return cur.fetchone()
+            if fetch == "all":
+                return cur.fetchall()
+    finally:
+        conn.close()
+
+def init_db():
+    run("""CREATE TABLE IF NOT EXISTS users (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        username VARCHAR(50) UNIQUE NOT NULL,
+        password_hash VARCHAR(255) NOT NULL)""")
+    run("""CREATE TABLE IF NOT EXISTS employees (
+        emp_id VARCHAR(10) PRIMARY KEY,
+        name VARCHAR(100) NOT NULL,
+        department VARCHAR(50),
+        email VARCHAR(100),
+        salary INT)""")
+
+def login_required(f):
+    @wraps(f)
+    def wrapper(*a, **kw):
+        if not session.get("user"):
+            return redirect("/login")
+        return f(*a, **kw)
+    return wrapper
+
+LAYOUT = """<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Employee Management System</title>
+<style>
+body{font-family:Arial,sans-serif;max-width:900px;margin:30px auto;padding:0 12px}
+nav{display:flex;justify-content:space-between;align-items:center;border-bottom:2px solid #1f3a5f;margin-bottom:16px}
+table{border-collapse:collapse;width:100%;margin:12px 0}
+th,td{border:1px solid #ccc;padding:8px;text-align:left}
+th{background:#f0f0f0}
+input{padding:6px;margin:3px}
+.msg{background:#eaf1fb;padding:8px;margin:8px 0;border-radius:4px}
+.inline{display:inline}
+</style></head><body>
+<nav><h2>Employee Management System</h2>
+{% if session.get('user') %}<span>Logged in as {{ session['user'] }} | <a href="/logout">Logout</a></span>{% endif %}</nav>
+{% for m in get_flashed_messages() %}<div class="msg">{{ m }}</div>{% endfor %}
+%%CONTENT%%
+</body></html>"""
+
+def page(body, **ctx):
+    return render_template_string(LAYOUT.replace("%%CONTENT%%", body), **ctx)
+
+LOGIN = """<h3>Login</h3>
+<form method="post">
+<input name="username" placeholder="Username" required>
+<input name="password" type="password" placeholder="Password" required>
+<button>Login</button></form>
+{% if first %}<p>No users yet. <a href="/register">Create the first user</a></p>{% endif %}"""
+
+REGISTER = """<h3>Create user</h3>
+<form method="post">
+<input name="username" placeholder="Username" required>
+<input name="password" type="password" placeholder="Password (min 6 characters)" required>
+<button>Create</button></form>"""
+
+INDEX = """<form method="get">
+<input name="q" value="{{ q }}" placeholder="Search by ID, name or department">
+<button>Search</button>{% if q %} <a href="/">Clear</a>{% endif %}</form>
+<table>
+<tr><th>ID</th><th>Name</th><th>Department</th><th>Email</th><th>Salary</th><th>Actions</th></tr>
+{% for e in employees %}
+<tr><td>{{ e.emp_id }}</td><td>{{ e.name }}</td><td>{{ e.department or '' }}</td>
+<td>{{ e.email or '' }}</td><td>{{ e.salary if e.salary is not none else '' }}</td>
+<td><a href="/edit/{{ e.emp_id }}">Edit</a>
+<form class="inline" method="post" action="/delete/{{ e.emp_id }}" onsubmit="return confirm('Delete this employee?')"><button>Delete</button></form></td></tr>
+{% else %}<tr><td colspan="6">No employees found.</td></tr>{% endfor %}
+</table>
+<p>Total shown: {{ employees|length }}</p>
+<h3>Add employee</h3>
+<form method="post" action="/add">
+<input name="emp_id" placeholder="ID (E001)" required maxlength="10">
+<input name="name" placeholder="Name" required>
+<input name="department" placeholder="Department">
+<input name="email" type="email" placeholder="Email">
+<input name="salary" type="number" placeholder="Salary">
+<button>Add</button></form>"""
+
+EDIT = """<h3>Edit employee {{ e.emp_id }}</h3>
+<form method="post">
+<input value="{{ e.emp_id }}" disabled>
+<input name="name" value="{{ e.name }}" required>
+<input name="department" value="{{ e.department or '' }}">
+<input name="email" type="email" value="{{ e.email or '' }}">
+<input name="salary" type="number" value="{{ e.salary if e.salary is not none else '' }}">
+<button>Save</button> <a href="/">Cancel</a></form>"""
+
+def salary_value(v):
+    v = (v or "").strip()
+    return int(v) if v else None
+
+@app.route("/health")
+def health():
+    run("SELECT 1")
+    return "ok"
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    first = run("SELECT COUNT(*) AS c FROM users", fetch="one")["c"] == 0
+    if request.method == "POST":
+        u = request.form["username"].strip()
+        user = run("SELECT * FROM users WHERE username=%s", (u,), "one")
+        if user and check_password_hash(user["password_hash"], request.form["password"]):
+            session["user"] = u
+            return redirect("/")
+        flash("Invalid username or password")
+    return page(LOGIN, first=first)
+
+@app.route("/register", methods=["GET", "POST"])
+def register():
+    first = run("SELECT COUNT(*) AS c FROM users", fetch="one")["c"] == 0
+    if not first and not session.get("user"):
+        return redirect("/login")
+    if request.method == "POST":
+        u = request.form["username"].strip()
+        p = request.form["password"]
+        if len(p) < 6:
+            flash("Password must be at least 6 characters")
+        else:
+            try:
+                run("INSERT INTO users (username, password_hash) VALUES (%s, %s)",
+                    (u, generate_password_hash(p)))
+                flash("User created. Please log in.")
+                session.clear()
+                return redirect("/login")
+            except pymysql.err.IntegrityError:
+                flash("That username already exists")
+    return page(REGISTER)
+
+@app.route("/logout")
+def logout():
+    session.clear()
+    return redirect("/login")
+
+@app.route("/")
+@login_required
+def index():
+    q = request.args.get("q", "").strip()
+    if q:
+        like = "%" + q + "%"
+        rows = run("SELECT * FROM employees WHERE emp_id LIKE %s OR name LIKE %s OR department LIKE %s ORDER BY emp_id",
+                   (like, like, like), "all")
+    else:
+        rows = run("SELECT * FROM employees ORDER BY emp_id", fetch="all")
+    return page(INDEX, employees=rows, q=q)
+
+@app.route("/add", methods=["POST"])
+@login_required
+def add():
+    try:
+        run("INSERT INTO employees (emp_id, name, department, email, salary) VALUES (%s,%s,%s,%s,%s)",
+            (request.form["emp_id"].strip(), request.form["name"].strip(),
+             request.form.get("department", "").strip(), request.form.get("email", "").strip(),
+             salary_value(request.form.get("salary"))))
+        flash("Employee added")
+    except pymysql.err.IntegrityError:
+        flash("That employee ID already exists")
+    return redirect("/")
+
+@app.route("/edit/<emp_id>", methods=["GET", "POST"])
+@login_required
+def edit(emp_id):
+    e = run("SELECT * FROM employees WHERE emp_id=%s", (emp_id,), "one")
+    if not e:
+        flash("Employee not found")
+        return redirect("/")
+    if request.method == "POST":
+        run("UPDATE employees SET name=%s, department=%s, email=%s, salary=%s WHERE emp_id=%s",
+            (request.form["name"].strip(), request.form.get("department", "").strip(),
+             request.form.get("email", "").strip(), salary_value(request.form.get("salary")), emp_id))
+        flash("Employee updated")
+        return redirect("/")
+    return page(EDIT, e=e)
+
+@app.route("/delete/<emp_id>", methods=["POST"])
+@login_required
+def delete(emp_id):
+    run("DELETE FROM employees WHERE emp_id=%s", (emp_id,))
+    flash("Employee deleted")
+    return redirect("/")
+
+init_db()
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=5000)
